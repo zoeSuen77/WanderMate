@@ -1,23 +1,35 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { VueDraggable } from 'vue-draggable-plus'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowDown, ArrowUp, Calendar, Check, Close, Delete, EditPen, Lock, Plus, Rank, Search, Unlock } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, Calendar, Delete, EditPen, Plus, Rank, Search } from '@element-plus/icons-vue'
 import MapCanvas from '../components/MapCanvas.vue'
+import PlannerAssistantPanel from '../components/assistant/PlannerAssistantPanel.vue'
+import PlannerMobileNav, { type PlannerMobileView } from '../components/planner/PlannerMobileNav.vue'
+import PlaceDetailPanel from '../components/planner/PlaceDetailPanel.vue'
 import { type Place, type PlaceType } from '../data/mock'
 import { useTripStore } from '../stores/tripStore'
 import { mapApi, type MapPlace } from '../api/maps'
+import { tripApi, type ApiRoutePlan } from '../api/trips'
 
 const route = useRoute()
 const router = useRouter()
 const store = useTripStore()
 const trip = computed(() => store.getTrip(route.params.id))
 const activeDay = ref(1)
+const mobileView = ref<PlannerMobileView>('map')
+const sidePanelMode = ref<'place' | 'assistant'>('assistant')
+const detailTrigger = ref<HTMLElement | null>(null)
 const selected = ref<Place | null>(null)
 const search = ref('')
 const addOpen = ref(false)
 const editOpen = ref(false)
 const editPlaceOpen = ref(false)
+const routeHistoryOpen = ref(false)
+const routeHistoryLoading = ref(false)
+const routeHistoryError = ref('')
+const routeHistory = ref<ApiRoutePlan[]>([])
+const activatingRouteId = ref('')
 const saving = ref(false)
 const searching = ref(false)
 const mapSearchEnabled = ref(false)
@@ -26,14 +38,13 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 const addForm = reactive({ name: '', english: '', type: '景点' as PlaceType, day: 1, time: '10:00', duration: '1.5小时', transport: '待规划', cost: 0, note: '', priority: 'WANT_TO_GO' as NonNullable<Place['priority']>, address: '', latitude: undefined as number | undefined, longitude: undefined as number | undefined, provider: '', providerPlaceId: '' })
 const editPlaceForm = reactive({ day: 1, time: '10:00', duration: '1.5小时', cost: 0, note: '', transport: '待规划', priority: 'WANT_TO_GO' as NonNullable<Place['priority']>, itemStatus: 'PENDING' as NonNullable<Place['itemStatus']> })
 const editForm = reactive({ title: '', days: 1, budget: 0, status: '规划中' as '规划中' | '已完成' | '即将出发', pace: '适中' })
-const drawerOpen = computed(() => Boolean(selected.value))
+const sidePanelOpen = computed(() => sidePanelMode.value === 'assistant' || Boolean(selected.value))
 const dayPlaces = computed(() => (trip.value?.places || []).filter((place) => (place.day || 1) === activeDay.value).sort((a, b) => (a.order || 0) - (b.order || 0) || a.time.localeCompare(b.time)))
 const visiblePlaces = computed(() => {
   const keyword = search.value.trim().toLowerCase()
   return keyword ? dayPlaces.value.filter((place) => `${place.name}${place.english}${place.type}`.toLowerCase().includes(keyword)) : dayPlaces.value
 })
 const routeSummary = computed(() => trip.value?.routeSummaries?.[activeDay.value])
-const selectedStatus = computed(() => selected.value?.itemStatus || 'PENDING')
 const routeStatusText = computed(() => ({ ACTIVE: '路线有效', STALE: '路线已过期', FAILED: '生成失败', DRAFT: '生成中' }[routeSummary.value?.status || ''] || '尚未生成路线'))
 const routeStatusClass = computed(() => (routeSummary.value?.status || 'EMPTY').toLowerCase())
 const plannedMinutes = computed(() => dayPlaces.value.reduce((sum, place) => sum + Math.round((Number.parseFloat(place.duration) || 1) * 60), 0) + (routeSummary.value?.travelMinutes || 0))
@@ -42,7 +53,46 @@ const sorting = ref(false)
 const sortAnnouncement = ref('')
 const typeClass = (type: Place['type']) => ({ '景点': 'sight', '美食': 'food', '酒店': 'hotel', '购物': 'shop' }[type])
 
-watch(activeDay, () => { selected.value = null; addForm.day = activeDay.value })
+const selectPlace = (place: Place) => {
+  detailTrigger.value = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  selected.value = place
+  sidePanelMode.value = 'place'
+}
+
+const closePlaceDetail = async () => {
+  selected.value = null
+  sidePanelMode.value = 'assistant'
+  await nextTick()
+  detailTrigger.value?.focus({ preventScroll: true })
+  detailTrigger.value = null
+}
+
+const handleProposalApplied = async () => {
+  if (!trip.value) return
+  const selectedId = selected.value?.id
+  const refreshed = await store.refreshTrip(trip.value.id)
+  selected.value = selectedId ? refreshed.places.find((place) => place.id === selectedId) || null : null
+  if (selected.value?.day) activeDay.value = selected.value.day
+  ElMessage.success('助手提案已确认并同步到行程')
+}
+
+const removePlaceFromDetail = async (place: Place) => {
+  await remove(place.id)
+  if (selected.value) return
+  await nextTick()
+  detailTrigger.value?.focus({ preventScroll: true })
+  detailTrigger.value = null
+}
+
+watch(activeDay, () => {
+  selected.value = null
+  if (sidePanelMode.value === 'place') sidePanelMode.value = 'assistant'
+  addForm.day = activeDay.value
+  routeHistoryOpen.value = false
+})
+watch(mobileView, (view) => {
+  if (view === 'assistant') sidePanelMode.value = 'assistant'
+})
 watch(dayPlaces, (places) => { if (!sorting.value) sortablePlaces.value = [...places] }, { immediate: true })
 watch(search, (keyword) => {
   clearTimeout(searchTimer)
@@ -203,6 +253,64 @@ const optimize = async () => {
   }
 }
 
+const routeStatusLabel = (status: string) => ({
+  ACTIVE: '当前有效',
+  STALE: '已过期',
+  SUPERSEDED: '历史版本',
+  FAILED: '生成失败',
+  DRAFT: '生成中',
+}[status] || status)
+
+const formatRouteTime = (value: string) => {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date)
+}
+
+const openRouteHistory = async () => {
+  const dayId = trip.value?.dayIds?.[activeDay.value]
+  if (!trip.value || !dayId) return
+  routeHistoryOpen.value = true
+  routeHistoryLoading.value = true
+  routeHistoryError.value = ''
+  routeHistory.value = []
+  try {
+    routeHistory.value = await tripApi.routeHistory(trip.value.id, dayId)
+  } catch (error) {
+    routeHistoryError.value = error instanceof Error ? error.message : '路线历史加载失败'
+  } finally {
+    routeHistoryLoading.value = false
+  }
+}
+
+
+const activateHistoricalRoute = async (plan: ApiRoutePlan) => {
+  if (!trip.value || !plan.activatable) return
+  try {
+    await ElMessageBox.confirm(
+      `确定重新激活路线版本 ${plan.version} 吗？这会恢复该版本保存的地点顺序。`,
+      '重新激活历史路线',
+      { type: 'warning', confirmButtonText: '重新激活', cancelButtonText: '取消' },
+    )
+    activatingRouteId.value = plan.id
+    await store.activateRoute(trip.value.id, activeDay.value, plan.id)
+    selected.value = null
+    await openRouteHistory()
+    ElMessage.success(`路线版本 ${plan.version} 已重新激活`)
+  } catch (error) {
+    if (error === 'cancel' || error === 'close') return
+    ElMessage.error(error instanceof Error ? error.message : '路线重新激活失败')
+  } finally {
+    activatingRouteId.value = ''
+  }
+}
+
 const openEdit = () => {
   if (!trip.value) return
   Object.assign(editForm, { title: trip.value.title, days: trip.value.days, budget: trip.value.budget, status: trip.value.status, pace: trip.value.pace || '适中' })
@@ -240,14 +348,15 @@ const savePlan = async () => {
       <div class="planner-actions"><el-button :icon="EditPen" @click="openEdit">编辑信息</el-button><el-button type="primary" @click="savePlan">保存计划</el-button></div>
     </header>
 
-    <div class="planner-workspace" :class="{ 'detail-closed': !drawerOpen }">
+    <div class="planner-workspace" :class="[{ 'detail-closed': !sidePanelOpen }, `mobile-view-${mobileView}`]">
       <aside class="itinerary-panel">
         <div class="itinerary-heading"><div><p class="eyebrow">ITINERARY</p><h2>{{ trip.city }}行程</h2><span><Calendar />{{ trip.date }}</span></div><button @click="optimize"><span>⌁</span> 优化路线</button></div>
         <div class="day-tabs"><button v-for="day in trip.days" :key="day" :class="{ active: activeDay === day }" @click="activeDay = day"><small>DAY</small><b>{{ String(day).padStart(2, '0') }}</b></button></div>
         <div class="day-overview"><span><b>DAY {{ activeDay }}</b><small>{{ dayPlaces.length ? `${trip.city}漫游` : '自由探索' }}</small><i class="route-state" :class="routeStatusClass">{{ routeStatusText }}</i></span><em>{{ dayPlaces.length }} 个地点 · 约 {{ (plannedMinutes / 60).toFixed(1) }} 小时</em></div>
+        <button class="route-history-button" type="button" @click="openRouteHistory">查看路线历史</button>
         <p v-if="routeSummary?.warnings?.length" class="route-warning">{{ routeSummary.warnings[0] }}</p>
         <VueDraggable v-if="dayPlaces.length" v-model="sortablePlaces" class="planner-place-list" role="list" aria-label="当天地点排序列表" :animation="160" handle=".drag-handle" ghost-class="sort-ghost" chosen-class="sort-chosen" :delay="120" :delay-on-touch-only="true" v-on:end="persistDraggedOrder">
-          <article v-for="(place, index) in sortablePlaces" :key="place.id" role="listitem" tabindex="0" :aria-label="place.name + '，第 ' + (index + 1) + ' 站。按 Alt 加上下方向键调整顺序'" :class="{ active: selected?.id === place.id, completed: place.itemStatus === 'COMPLETED', skipped: place.itemStatus === 'SKIPPED' }" v-on:keydown.alt.up.prevent="movePlaceBy(place, -1)" v-on:keydown.alt.down.prevent="movePlaceBy(place, 1)" v-on:click="selected = place">
+          <article v-for="(place, index) in sortablePlaces" :key="place.id" role="listitem" tabindex="0" :aria-label="place.name + '，第 ' + (index + 1) + ' 站。按 Alt 加上下方向键调整顺序'" :class="{ active: selected?.id === place.id, completed: place.itemStatus === 'COMPLETED', skipped: place.itemStatus === 'SKIPPED' }" v-on:keydown.alt.up.prevent="movePlaceBy(place, -1)" v-on:keydown.alt.down.prevent="movePlaceBy(place, 1)" v-on:click="selectPlace(place)">
             <div class="place-time">{{ place.time }}<span v-if="index < sortablePlaces.length - 1" /></div><i :class="typeClass(place.type)">{{ index + 1 }}</i>
             <div><small>{{ place.type }} · {{ place.duration }}<template v-if="place.locked"> · 已锁定</template></small><b>{{ place.name }}</b><p>{{ place.itemStatus === 'COMPLETED' ? '已完成' : place.itemStatus === 'SKIPPED' ? '已跳过' : place.transport }}</p></div>
             <div class="sort-controls">
@@ -265,20 +374,63 @@ const savePlan = async () => {
 
       <section class="planner-map">
         <div class="map-search"><div class="map-search-box"><el-input v-model="search" :prefix-icon="Search" :loading="searching" :placeholder="mapSearchEnabled ? '搜索高德地点，或筛选当天地点' : '筛选当天的景点、餐厅或酒店'" clearable /><div v-if="remoteResults.length" class="poi-results"><button v-for="place in remoteResults" :key="place.providerPlaceId" @click="chooseRemotePlace(place)"><span><b>{{ place.name }}</b><small>{{ place.category }}</small></span><em>{{ place.address || trip.city }}</em></button></div></div><el-button type="primary" :icon="Plus" @click="openAdd">添加地点</el-button></div>
-        <MapCanvas :city="trip.city" :places="visiblePlaces" :selected-id="selected?.id" :route-points="trip.routePoints?.[activeDay] || []" @select="selected = $event" />
+        <MapCanvas :city="trip.city" :places="visiblePlaces" :selected-id="selected?.id" :route-points="trip.routePoints?.[activeDay] || []" @select="selectPlace" />
       </section>
 
-      <aside v-if="selected" class="place-detail-panel">
-        <button class="detail-close" aria-label="关闭详情" @click="selected = null"><Close /></button>
-        <div class="detail-photo" :class="typeClass(selected.type)"><span class="detail-photo-shape" /><small>{{ selected.english }}</small><b>{{ selected.name }}</b></div>
-        <div class="detail-content"><el-tag effect="plain" round>{{ selected.type }}</el-tag><el-tag v-if="selectedStatus !== 'PENDING'" :type="selectedStatus === 'COMPLETED' ? 'success' : 'info'" effect="plain" round>{{ selectedStatus === 'COMPLETED' ? '已完成' : '已跳过' }}</el-tag><h2>{{ selected.name }}</h2><p class="detail-english">{{ selected.english }}</p>
-          <p class="detail-description">{{ selected.address || '暂无可靠地址信息' }}</p>
-          <dl><div><dt>数据来源</dt><dd>{{ selected.provider || '用户录入' }}</dd></div><div><dt>停留时间</dt><dd>{{ selected.duration }}</dd></div><div><dt>预算估算</dt><dd>¥{{ selected.cost }}</dd></div><div><dt>交通建议</dt><dd>{{ selected.transport }}</dd></div></dl>
-          <div class="detail-note"><b>✦ 行程备注</b><p>{{ selected.note || '可以在后续编辑中添加备注。' }}</p></div>
-          <div class="detail-actions"><el-button type="primary" :icon="EditPen" @click="openPlaceEdit(selected)">编辑地点安排</el-button><el-button v-if="selectedStatus !== 'COMPLETED'" :icon="Check" @click="setItemStatus(selected, 'COMPLETED')">标记完成</el-button><el-button v-if="selectedStatus !== 'SKIPPED'" @click="setItemStatus(selected, 'SKIPPED')">跳过此地点</el-button><el-button v-if="selectedStatus !== 'PENDING'" @click="setItemStatus(selected, 'PENDING')">恢复待开始</el-button><el-button :icon="selected.locked ? Unlock : Lock" @click="toggleLock(selected)">{{ selected.locked ? '解锁地点' : '锁定地点' }}</el-button><el-button :icon="Delete" @click="remove(selected.id)">从行程删除</el-button></div>
-        </div>
-      </aside>
+      <PlannerAssistantPanel
+        v-if="sidePanelMode === 'assistant'"
+        :trip-id="trip.id"
+        :city="trip.city"
+        :selected-day-id="trip.dayIds?.[activeDay]"
+        :selected-item-id="selected?.id"
+        :has-selected-place="Boolean(selected)"
+        @show-place="sidePanelMode = 'place'"
+        @proposal-applied="handleProposalApplied"
+      />
+
+      <PlaceDetailPanel
+        v-if="selected && sidePanelMode === 'place'"
+        :show-tabs="true"
+        :place="selected"
+        @close="closePlaceDetail"
+        @assistant="sidePanelMode = 'assistant'"
+        @edit="openPlaceEdit"
+        @status="setItemStatus"
+        @toggle-lock="toggleLock"
+        @remove="removePlaceFromDetail"
+      />
     </div>
+
+    <PlannerMobileNav v-model="mobileView" />
+
+    <el-dialog v-model="routeHistoryOpen" :title="`Day ${activeDay} 路线历史`" width="min(600px, 92vw)">
+      <div v-loading="routeHistoryLoading" class="route-history-dialog">
+        <el-alert v-if="routeHistoryError" :title="routeHistoryError" type="error" show-icon :closable="false">
+          <template #default><el-button text type="primary" @click="openRouteHistory">重新加载</el-button></template>
+        </el-alert>
+        <el-empty v-else-if="!routeHistoryLoading && !routeHistory.length" description="当天还没有生成过路线" />
+        <ol v-else class="route-history-list">
+          <li v-for="plan in routeHistory" :key="plan.id" :class="{ active: plan.status === 'ACTIVE' }">
+            <header>
+              <span><b>版本 {{ plan.version }}</b><el-tag size="small" :type="plan.status === 'ACTIVE' ? 'success' : plan.status === 'STALE' ? 'warning' : 'info'">{{ routeStatusLabel(plan.status) }}</el-tag></span>
+              <time :datetime="plan.calculatedAt">{{ formatRouteTime(plan.calculatedAt) }}</time>
+            </header>
+            <dl>
+              <div><dt>来源</dt><dd>{{ plan.provider || 'ESTIMATE' }}</dd></div>
+              <div><dt>距离</dt><dd>{{ (plan.distanceMeters / 1000).toFixed(1) }} km</dd></div>
+              <div><dt>通勤</dt><dd>{{ plan.travelMinutes }} 分钟</dd></div>
+              <div><dt>步行</dt><dd>{{ plan.walkingMinutes }} 分钟</dd></div>
+            </dl>
+            <p v-if="plan.warnings?.length">{{ plan.warnings.join('；') }}</p>
+            <footer class="route-history-actions">
+              <small v-if="!plan.activatable">{{ plan.activationBlockReason || '当前版本不可重新激活' }}</small>
+              <el-button v-else size="small" type="primary" plain :loading="activatingRouteId === plan.id" @click="activateHistoricalRoute(plan)">重新激活</el-button>
+            </footer>
+          </li>
+        </ol>
+        <p class="route-history-readonly">只有地点、时间和约束仍兼容的历史版本可以重新激活。</p>
+      </div>
+    </el-dialog>
 
     <el-dialog v-model="addOpen" title="添加行程地点" width="min(520px, 92vw)" destroy-on-close>
       <el-form :model="addForm" label-position="top"><div class="dialog-form-grid"><el-form-item label="地点名称" class="span-2"><el-input v-model="addForm.name" placeholder="例如：洪崖洞" /></el-form-item><el-form-item v-if="addForm.address" label="地点地址" class="span-2"><el-input v-model="addForm.address" readonly /></el-form-item><el-form-item label="英文名"><el-input v-model="addForm.english" placeholder="可选" /></el-form-item><el-form-item label="类型"><el-select v-model="addForm.type"><el-option v-for="type in ['景点','美食','酒店','购物']" :key="type" :value="type" /></el-select></el-form-item><el-form-item label="安排日期"><el-select v-model="addForm.day"><el-option v-for="day in trip.days" :key="day" :label="`Day ${day}`" :value="day" /></el-select></el-form-item><el-form-item label="优先级"><el-select v-model="addForm.priority"><el-option label="必去" value="MUST_GO" /><el-option label="想去" value="WANT_TO_GO" /><el-option label="备选" value="OPTIONAL" /></el-select></el-form-item><el-form-item label="开始时间"><el-time-select v-model="addForm.time" start="07:00" step="00:30" end="23:00" /></el-form-item><el-form-item label="停留时长"><el-input v-model="addForm.duration" /></el-form-item><el-form-item label="预算"><el-input-number v-model="addForm.cost" :min="0" :step="50" /></el-form-item><el-form-item label="交通建议"><el-input v-model="addForm.transport" /></el-form-item><el-form-item label="备注" class="span-2"><el-input v-model="addForm.note" type="textarea" :rows="3" /></el-form-item></div></el-form>

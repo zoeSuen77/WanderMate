@@ -13,6 +13,7 @@ declare module 'vue' {
   export interface GlobalComponents {
     AppShell: typeof import('./../components/AppShell.vue')['default']
     DayTimeline: typeof import('./../components/DayTimeline.vue')['default']
+    ElAlert: typeof import('element-plus/es')['ElAlert']
     ElButton: typeof import('element-plus/es')['ElButton']
     ElCheckboxButton: typeof import('element-plus/es')['ElCheckboxButton']
     ElCheckboxGroup: typeof import('element-plus/es')['ElCheckboxGroup']
@@ -38,9 +39,15 @@ declare module 'vue' {
     ElTag: typeof import('element-plus/es')['ElTag']
     ElTimeSelect: typeof import('element-plus/es')['ElTimeSelect']
     MapCanvas: typeof import('./../components/MapCanvas.vue')['default']
+    PlaceDetailPanel: typeof import('./../components/planner/PlaceDetailPanel.vue')['default']
+    PlannerAssistantPanel: typeof import('./../components/assistant/PlannerAssistantPanel.vue')['default']
+    PlannerMobileNav: typeof import('./../components/planner/PlannerMobileNav.vue')['default']
     RealMap: typeof import('./../components/RealMap.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
     TripCard: typeof import('./../components/TripCard.vue')['default']
+  }
+  export interface GlobalDirectives {
+    vLoading: typeof import('element-plus/es')['ElLoadingDirective']
   }
 }

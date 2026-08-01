@@ -6,7 +6,7 @@ import { Compass, Fold, House, MapLocation, Notebook, Plus, User } from '@elemen
 const route = useRoute()
 const router = useRouter()
 const compact = ref(false)
-const hideSidebar = computed(() => route.name === 'planner')
+const hideSidebar = computed(() => ['planner', 'trip-today'].includes(String(route.name)))
 const activePath = computed(() => route.path)
 
 const items = [

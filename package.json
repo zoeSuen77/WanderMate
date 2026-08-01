@@ -9,10 +9,12 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "dev:backend": "cd backend && ./mvnw spring-boot:run",
+    "dev:agent": "cd agent-service && .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8090 --reload",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0",
     "test": "node --test tests/prototype.test.mjs",
-    "test:backend": "cd backend && ./mvnw test"
+    "test:backend": "cd backend && ./mvnw test",
+    "test:agent": "cd agent-service && .venv/bin/python -m pytest"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
