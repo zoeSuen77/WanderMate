@@ -17,6 +17,7 @@ public class RoutePlanEntity {
     public String provider = "ESTIMATE";
     @Column(length = 4000) public String orderedItemIds;
     @Column(length = 2000) public String warnings;
+    @Column(length = 64) public String inputSignature;
     @Column(nullable = false) public OffsetDateTime createdAt;
     public RoutePlanEntity() {}
 }

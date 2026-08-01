@@ -66,5 +66,6 @@ public final class TripDtos {
                                     int distanceMeters, int travelMinutes, int walkingMinutes,
                                     long estimatedTransportCost, List<UUID> orderedItemIds,
                                     List<RouteLegResponse> legs, List<String> warnings,
-                                    String provider, OffsetDateTime calculatedAt) {}
+                                    String provider, OffsetDateTime calculatedAt,
+                                    boolean activatable, String activationBlockReason) {}
 }

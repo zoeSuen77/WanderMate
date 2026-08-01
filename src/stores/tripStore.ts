@@ -263,6 +263,22 @@ async function updatePlace(tripId: string, placeId: string, patch: Partial<Place
   return refreshed.places.find((item) => item.id === placeId)!
 }
 
+async function completePlace(tripId: string, placeId: string) {
+  const place = getTrip(tripId)?.places.find((item) => item.id === placeId)
+  if (!place?.dayId) throw new Error('找不到地点所属行程')
+  await tripApi.completeItem(tripId, place.dayId, placeId)
+  const refreshed = await refreshTrip(tripId)
+  return refreshed.places.find((item) => item.id === placeId)!
+}
+
+async function skipPlace(tripId: string, placeId: string) {
+  const place = getTrip(tripId)?.places.find((item) => item.id === placeId)
+  if (!place?.dayId) throw new Error('找不到地点所属行程')
+  await tripApi.skipItem(tripId, place.dayId, placeId)
+  const refreshed = await refreshTrip(tripId)
+  return refreshed.places.find((item) => item.id === placeId)!
+}
+
 async function removePlace(tripId: string, placeId: string) {
   const trip = getTrip(tripId)
   const place = trip?.places.find((item) => item.id === placeId)
@@ -294,6 +310,15 @@ async function optimizeDay(tripId: string, day: number) {
   return refreshTrip(tripId)
 }
 
+
+async function activateRoute(tripId: string, day: number, routePlanId: string) {
+  const trip = getTrip(tripId)
+  const dayId = trip?.dayIds?.[day]
+  if (!dayId) throw new Error('找不到对应的每日行程')
+  await tripApi.activateRoute(tripId, dayId, routePlanId)
+  return refreshTrip(tripId)
+}
+
 async function reset() {
   await initialize(true)
 }
@@ -305,16 +330,20 @@ export function useTripStore() {
     error: computed(() => state.error),
     source: computed(() => state.source),
     initialize,
+    refreshTrip,
     getTrip,
     createTrip,
     updateTrip,
     removeTrip,
     addPlace,
     updatePlace,
+    completePlace,
+    skipPlace,
     removePlace,
     reorderDay,
     movePlace,
     optimizeDay,
+    activateRoute,
     reset,
   }
 }

@@ -7,6 +7,9 @@ import com.wandermate.api.support.ApiException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.*;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -183,6 +186,13 @@ public class TripService {
     }
 
     @Transactional(readOnly = true)
+    public ItemResponse item(UUID tripId, UUID dayId, UUID itemId) {
+        requireTrip(tripId); requireDay(tripId, dayId);
+        TripItemEntity item = requireItem(dayId, itemId);
+        return itemResponse(item, places.findById(item.placeId).orElse(null));
+    }
+
+    @Transactional(readOnly = true)
     public List<PlaceResponse> searchPlaces(String query) {
         return places.findTop20ByUserIdAndNameContainingIgnoreCaseOrderByName(LOCAL_USER_ID, Optional.ofNullable(query).orElse(""))
             .stream().map(this::placeResponse).toList();
@@ -193,6 +203,41 @@ public class TripService {
         requireTrip(tripId); requireDay(tripId, dayId);
         return routePlans.findByTripDayIdOrderByPlanVersionDesc(dayId).stream()
             .map(plan -> routePlanResponse(plan, dayId)).toList();
+    }
+
+
+    @Transactional
+    public RoutePlanResponse activateRoute(UUID tripId, UUID dayId, UUID routePlanId) {
+        TripEntity trip = requireTrip(tripId);
+        TripDayEntity day = requireDay(tripId, dayId);
+        RoutePlanEntity plan = routePlans.findById(routePlanId)
+            .filter(value -> value.tripDayId.equals(dayId))
+            .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ROUTE_PLAN_NOT_FOUND", "路线历史版本不存在"));
+        if (routePlanId.equals(day.activeRoutePlanId) && "ACTIVE".equals(plan.status)) {
+            return routePlanResponse(plan, dayId);
+        }
+        String blockReason = activationBlockReason(plan, day);
+        if (blockReason != null) {
+            throw new ApiException(HttpStatus.CONFLICT, "ROUTE_PLAN_INCOMPATIBLE", blockReason);
+        }
+
+        List<TripItemEntity> currentItems = items.findByTripDayIdOrderBySortOrder(dayId);
+        Map<UUID, TripItemEntity> byId = currentItems.stream()
+            .collect(Collectors.toMap(item -> item.id, item -> item));
+        List<UUID> storedOrder = parseIds(plan.orderedItemIds);
+        if (storedOrder.size() != currentItems.size() || !byId.keySet().equals(new HashSet<>(storedOrder))) {
+            throw new ApiException(HttpStatus.CONFLICT, "ROUTE_PLAN_INCOMPATIBLE", "当前地点集合已变化，请重新生成路线");
+        }
+        saveOrder(storedOrder.stream().map(byId::get).toList());
+
+        routePlans.findByTripDayIdOrderByPlanVersionDesc(dayId).forEach(candidate -> {
+            candidate.status = candidate.id.equals(plan.id) ? "ACTIVE" : "SUPERSEDED";
+            routePlans.save(candidate);
+        });
+        day.activeRoutePlanId = plan.id;
+        days.save(day);
+        touchTrip(trip);
+        return routePlanResponse(plan, dayId);
     }
 
     @Transactional
@@ -257,7 +302,9 @@ public class TripService {
             cursor = item.startTime.plusMinutes(item.durationMinutes + travel);
         }
         plan.provider = usedRealMap ? (usedEstimate ? "MIXED" : "AMAP") : "ESTIMATE";
-        items.saveAll(list); routePlans.save(plan);
+        items.saveAllAndFlush(list);
+        plan.inputSignature = routeInputSignature(dayId);
+        routePlans.save(plan);
         day.activeRoutePlanId = plan.id; days.save(day); touchTrip(trip);
         List<String> warnings = new ArrayList<>();
         if (list.size() > 1 && !usedRealMap) warnings.add("未配置地图 Key 或地点缺少坐标，当前使用本地确定性估算");
@@ -266,8 +313,7 @@ public class TripService {
         if (cursor.isAfter(day.availableUntil)) warnings.add("行程预计超过当天可用时间");
         plan.orderedItemIds = list.stream().map(item -> item.id.toString()).collect(Collectors.joining(","));
         plan.warnings = String.join("\n", warnings); routePlans.save(plan);
-        return new RoutePlanResponse(plan.id, dayId, nextVersion, plan.status, plan.distanceMeters, plan.travelMinutes, plan.walkingMinutes,
-            plan.estimatedTransportCost, list.stream().map(i -> i.id).toList(), legs, warnings, plan.provider, plan.createdAt);
+        return routePlanResponse(plan, dayId);
     }
 
     private void createDays(TripEntity trip, UUID cityId, int from, int to) {
@@ -298,9 +344,46 @@ public class TripService {
         if (order.isEmpty()) order = items.findByTripDayIdOrderBySortOrder(dayId).stream().map(item -> item.id).toList();
         List<String> warnings = Optional.ofNullable(plan.warnings).filter(value -> !value.isBlank())
             .map(value -> Arrays.asList(value.split("\\n"))).orElse(List.of());
+        TripDayEntity day = days.findById(dayId).orElse(null);
+        String blockReason = day == null ? "每日行程不存在" : activationBlockReason(plan, day);
         return new RoutePlanResponse(plan.id, dayId, plan.planVersion, plan.status, plan.distanceMeters,
             plan.travelMinutes, plan.walkingMinutes, plan.estimatedTransportCost, order, legs, warnings,
-            Optional.ofNullable(plan.provider).orElse("ESTIMATE"), plan.createdAt);
+            Optional.ofNullable(plan.provider).orElse("ESTIMATE"), plan.createdAt,
+            blockReason == null, blockReason);
+    }
+
+
+    private String activationBlockReason(RoutePlanEntity plan, TripDayEntity day) {
+        if (plan.id.equals(day.activeRoutePlanId) && "ACTIVE".equals(plan.status)) return "当前正在使用";
+        if ("FAILED".equals(plan.status) || "DRAFT".equals(plan.status)) return "该路线尚未成功生成";
+        if (plan.inputSignature == null || plan.inputSignature.isBlank()) return "旧版本缺少兼容信息，请重新生成路线";
+        if (!plan.inputSignature.equals(routeInputSignature(day.id))) return "当前地点、时间或约束已变化，请重新生成路线";
+        return null;
+    }
+
+    private String routeInputSignature(UUID dayId) {
+        String payload = items.findByTripDayIdOrderBySortOrder(dayId).stream()
+            .sorted(Comparator.comparing(item -> item.id))
+            .map(item -> {
+                PlaceEntity place = places.findById(item.placeId).orElse(null);
+                return String.join("~",
+                    item.id.toString(),
+                    Objects.toString(item.placeId, ""),
+                    Objects.toString(item.startTime, ""),
+                    Integer.toString(item.durationMinutes),
+                    Objects.toString(item.priority, ""),
+                    Boolean.toString(item.locked),
+                    Objects.toString(item.status, ""),
+                    place == null ? "" : Objects.toString(place.latitude, ""),
+                    place == null ? "" : Objects.toString(place.longitude, ""));
+            })
+            .collect(Collectors.joining("|"));
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
     }
 
     private List<UUID> parseIds(String value) {

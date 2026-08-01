@@ -33,6 +33,14 @@ logging:
   level:
     org.hibernate.SQL: warn
 wandermate:
+  agent:
+    enabled: ${AGENT_ENABLED:false}
+    write-enabled: ${AGENT_WRITE_ENABLED:false}
+    complex-planning-enabled: ${COMPLEX_PLANNING_ENABLED:false}
+    rag-enabled: ${RAG_ENABLED:false}
+    base-url: ${AGENT_BASE_URL:http://127.0.0.1:8090}
+    request-timeout-seconds: ${AGENT_REQUEST_TIMEOUT_SECONDS:15}
+    internal-token: ${WANDERMATE_AGENT_INTERNAL_TOKEN:}
   maps:
     provider: amap
     amap:

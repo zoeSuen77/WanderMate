@@ -12,6 +12,11 @@
 
 # testing
 /coverage
+/agent-service/.pytest_cache/
+/agent-service/**/__pycache__/
+/agent-service/.venv/
+/agent-service/data/
+*.egg-info/
 
 # next.js
 /.next/
@@ -44,6 +49,7 @@ next-env.d.ts
 
 # Local backend data
 /backend/data/
+/data/
 
 # Legacy scaffolds not used by the Vue + Spring Boot application
 /.openai/

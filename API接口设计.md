@@ -1,646 +1,414 @@
 # WanderMate API 接口设计
 
-> 文档状态：设计稿，尚未实现。
-> 适用范围：当前 Vue 3 前端原型与后续 Spring Boot 业务后端。
-> 设计原则：前端不直接访问数据库、地图或 LLM；重要的 AI 修改必须先生成提案，用户确认后再写入正式行程。
+> 版本：API v3.2
+> 更新日期：2026-07-29
+> 状态：旅行/地图 API、复杂提案、单 Agent、Spring SSE 与纯文本/Markdown 资料只读检索已实现；长期会话、revise 和文件解析待实现
 
-## 1. 总体架构
+## 1. 原则
 
-```mermaid
-flowchart LR
-    A["Vue 3 Web App"] -->|HTTPS / JSON| B["Spring Boot API"]
-    B --> C["PostgreSQL"]
-    B --> D["Map / POI Provider"]
-    B --> E["Route Planner"]
-    B --> F["FastAPI AI Service"]
-    F --> G["LLM / LangGraph"]
-    F --> E
-```
+- 浏览器只访问 Spring Boot `/api/v1`；
+- Spring Boot 是正式业务数据的唯一写入口；
+- POI、路线、天气和 LLM 密钥不暴露给浏览器；
+- 复杂 AI 修改先生成 ChangeProposal，确认后事务写入；
+- 路线、预算、冲突和版本结果由确定性服务产生；
+- AI API 与现有旅行 CRUD 解耦，Agent 不直接访问业务数据库。
 
-### 1.1 服务职责
-
-| 服务 | 职责 |
-| --- | --- |
-| Vue 3 Web App | 页面渲染、表单、用户确认和交互状态 |
-| Spring Boot API | 用户、旅行、城市、每日行程、地点、预算和权限 |
-| Route Planner | 日内分组、路线排序、通勤时间与路线段生成 |
-| FastAPI AI Service | 理解自然语言、读取旅行上下文、生成可确认的变更提案 |
-| PostgreSQL | 持久化业务数据、路线版本、变更记录和用户记忆 |
-
-## 2. 数据关系建议
-
-原始数据关系可以作为 MVP 骨架，但建议补充 `TripCity → TripDay` 关系，并将 `TripDay → RoutePlan` 设计为可版本化的一对多。
-
-```mermaid
-erDiagram
-    USER ||--o{ TRIP : owns
-    TRIP ||--o{ TRIP_CITY : contains
-    TRIP ||--o{ TRIP_DAY : contains
-    TRIP_CITY ||--o{ TRIP_DAY : schedules
-    TRIP_DAY ||--o{ TRIP_ITEM : contains
-    PLACE ||--o{ TRIP_ITEM : referenced_by
-    TRIP_DAY ||--o{ ROUTE_PLAN : versions
-    ROUTE_PLAN ||--o{ ROUTE_LEG : contains
-    TRIP_ITEM ||--o{ ROUTE_LEG : connects
-```
-
-### 2.1 关键调整
-
-1. `trip_day.trip_city_id` 用于表示当天主要所在城市，支持多城旅行。
-2. `trip_item.place_id` 允许为空，因为行程项目也可能是自由时间、城际交通或备注。
-3. `TripDay 1:N RoutePlan`，便于保留重新规划的历史版本。
-4. `trip_day.active_route_plan_id` 指向当前正式使用的路线。
-5. `RouteLeg` 保存相邻行程项之间的步行、公交或驾车路线。
-6. `trip_item.sort_order` 保存日内顺序，并对 `(trip_day_id, sort_order)` 建立唯一约束。
-
-## 3. 通用约定
-
-### 3.1 基础地址
+## 2. 本地地址
 
 ```text
-/api/v1
+Frontend:      http://localhost:3000
+Spring Boot:   http://localhost:8080/api/v1
+Agent Service: http://127.0.0.1:8090（健康检查与简单只读任务，仅服务端访问）
 ```
 
-本地开发建议：
+Vite 开发环境将 `/api` 代理到 Spring Boot。
 
-```text
-Frontend: http://localhost:3000
-Backend:  http://localhost:8080/api/v1
-```
+## 3. 通用格式
 
-### 3.2 数据格式
-
-- Content-Type：`application/json`
+- `Content-Type: application/json`
 - ID：UUID 字符串
-- 时间：ISO 8601，例如 `2026-08-12T09:30:00+08:00`
 - 日期：`YYYY-MM-DD`
-- 金额：最小货币单位整数，如人民币分，避免浮点误差
-- 币种：ISO 4217，例如 `CNY`、`JPY`
-- 经纬度：WGS84
+- 时间：ISO 8601，包含时区
+- 金额：最小货币单位整数，默认 `CNY`
+- 经纬度：API 对外注明坐标系；高德数据使用 GCJ-02
+- 幂等写入：`Idempotency-Key` 请求头
+- 版本修改：请求体或 `If-Match` 携带基线版本
 
-### 3.3 请求头
+当前 API 使用统一包裹：
 
-```http
-Authorization: Bearer <access_token>
-X-Request-Id: <uuid>
-Idempotency-Key: <uuid>
+```json
+{
+  "data": {},
+  "message": null
+}
 ```
 
-`Idempotency-Key` 建议用于创建旅行、生成路线、确认 AI 提案等不可重复执行的操作。
+目标错误格式：
 
-### 3.4 成功响应
+```json
+{
+  "code": "TRIP_VERSION_CONFLICT",
+  "message": "旅行已更新，请重新生成提案",
+  "traceId": "uuid",
+  "retryable": false,
+  "details": {}
+}
+```
 
-单条数据：
+## 4. 当前已实现 API
+
+### 4.1 用户
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/users/me` | 获取本地固定用户 |
+
+### 4.2 旅行
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/trips?status=&query=` | 列表、状态筛选和搜索 |
+| POST | `/trips` | 创建旅行与每日行程 |
+| GET | `/trips/{tripId}` | 获取旅行 |
+| PATCH | `/trips/{tripId}` | 更新旅行 |
+| DELETE | `/trips/{tripId}` | 删除旅行 |
+| GET | `/trips/{tripId}/overview` | 首页/详情聚合 |
+| GET | `/trips/{tripId}/planner` | 规划页聚合 |
+| GET | `/trips/{tripId}/days` | 每日行程 |
+
+### 4.3 行程项
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/trips/{tripId}/days/{dayId}/items` | 新增地点/行程项 |
+| PATCH | `/trips/{tripId}/days/{dayId}/items/{itemId}` | 编辑行程项 |
+| DELETE | `/trips/{tripId}/days/{dayId}/items/{itemId}` | 删除行程项 |
+| PUT | `/trips/{tripId}/days/{dayId}/items/order` | 同日批量排序 |
+| POST | `/trips/{tripId}/days/{dayId}/items/{itemId}/move` | 跨日移动 |
+| POST | `/trips/{tripId}/days/{dayId}/items/{itemId}/complete` | 标记完成 |
+| POST | `/trips/{tripId}/days/{dayId}/items/{itemId}/skip` | 标记跳过 |
+
+影响路线的新增、编辑、删除、排序或移动会使旧路线变为 `STALE`。
+
+### 4.4 地点与地图
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/places/search?query=` | 搜索已保存地点 |
+| GET | `/map/config` | 获取浏览器地图显示配置 |
+| GET | `/map/places/search?keyword=&city=` | 搜索地图 POI |
+| POST | `/map/routes` | 通用路线计算 |
+
+### 4.5 路线计划
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/trips/{tripId}/days/{dayId}/route-plans/generate` | 生成并保存当日路线 |
+| GET | `/trips/{tripId}/days/{dayId}/route-plans` | 查询路线历史 |
+| POST | `/trips/{tripId}/days/{dayId}/route-plans/{routePlanId}/activate` | 兼容性校验通过后重新激活历史路线 |
+
+路线响应包含 `activatable` 和 `activationBlockReason`。后端使用路线输入签名判断当前地点、时间和约束是否仍兼容；不兼容时返回 HTTP `409` 与错误码 `ROUTE_PLAN_INCOMPATIBLE`，不会修改当前有效路线。
+
+### 4.6 AI 简单只读 SSE（已实现）
+
+```http
+POST /api/v1/trips/{tripId}/assistant/query
+Accept: text/event-stream
+```
+
+请求：`{"message":"预算还剩多少","context":{"selectedDayId":"uuid"}}`。Spring 校验旅行后调用 Agent Service，并输出 `run.started`、`stage.changed`、`tool.completed`、`assistant.delta`、`run.completed`。该预览端点不创建长期会话、不写旅行，默认由 `AGENT_ENABLED=false` 关闭。
+
+### 4.7 旅行资料（2026-07-29 已实现）
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/trips/{tripId}/knowledge/documents` | 导入纯文本或 Markdown |
+| GET | `/trips/{tripId}/knowledge/documents` | 列出元数据，不返回全文 |
+| DELETE | `/trips/{tripId}/knowledge/documents/{documentId}` | 删除资料 |
+
+导入请求为 JSON：`fileName`、可选 `title`、`mediaType` 和 `content`。`mediaType` 仅允许 `text/plain`、`text/markdown`；单份最多 200,000 字符，每个旅行最多 50 份。该能力默认由 `RAG_ENABLED=false` 关闭。
+
+## 5. AI 完整会话 API（目标）
+
+### 5.1 创建会话
+
+```http
+POST /api/v1/trips/{tripId}/assistant/conversations
+```
+
+响应：
 
 ```json
 {
   "data": {
-    "id": "trip_uuid",
-    "title": "山城食光漫游"
+    "conversationId": "uuid",
+    "tripId": "uuid",
+    "tripVersion": 12
   }
 }
 ```
 
-列表数据：
-
-```json
-{
-  "data": [],
-  "page": {
-    "cursor": null,
-    "nextCursor": "next_cursor",
-    "hasMore": true
-  }
-}
-```
-
-### 3.5 错误响应
-
-```json
-{
-  "error": {
-    "code": "TRIP_NOT_FOUND",
-    "message": "旅行计划不存在",
-    "details": [],
-    "requestId": "request_uuid"
-  }
-}
-```
-
-建议状态码：
-
-| HTTP | 场景 |
-| --- | --- |
-| 200 | 查询或修改成功 |
-| 201 | 创建成功 |
-| 202 | 路线规划或 AI 任务已接收 |
-| 204 | 删除成功 |
-| 400 | 请求格式错误 |
-| 401 | 未登录或 Token 失效 |
-| 403 | 无权访问该旅行 |
-| 404 | 资源不存在 |
-| 409 | 版本冲突、重复确认或顺序冲突 |
-| 422 | 业务校验失败 |
-| 429 | 地图、AI 或用户请求超限 |
-| 500 | 内部错误 |
-
-## 4. P0：用户与认证接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| POST | `/auth/register` | 注册 |
-| POST | `/auth/login` | 登录 |
-| POST | `/auth/refresh` | 刷新 Access Token |
-| POST | `/auth/logout` | 退出登录 |
-| GET | `/users/me` | 获取当前用户 |
-| PATCH | `/users/me` | 修改昵称、头像和默认偏好 |
-| DELETE | `/users/me` | 注销用户并进入数据删除流程 |
-
-如果第一版仅个人 localhost 使用，可以暂时使用固定本地用户，但业务表仍保留 `user_id`。
-
-## 5. P0：旅行计划接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/trips` | 分页查询当前用户的旅行 |
-| POST | `/trips` | 创建旅行 |
-| GET | `/trips/{tripId}` | 获取旅行基础信息 |
-| PATCH | `/trips/{tripId}` | 修改标题、日期、预算、节奏和状态 |
-| DELETE | `/trips/{tripId}` | 软删除旅行 |
-| GET | `/trips/{tripId}/overview` | 首页/详情页聚合摘要 |
-| GET | `/trips/{tripId}/planner` | 规划页聚合数据 |
-
-### 5.1 查询参数
+### 5.2 发送消息并创建 run
 
 ```http
-GET /api/v1/trips?status=PLANNING&query=重庆&cursor=xxx&limit=20
-```
-
-| 参数 | 说明 |
-| --- | --- |
-| `status` | `DRAFT` / `PLANNING` / `UPCOMING` / `IN_PROGRESS` / `COMPLETED` / `ARCHIVED` |
-| `query` | 按标题或城市搜索 |
-| `cursor` | 游标分页 |
-| `limit` | 默认 20，最大 100 |
-
-### 5.2 创建旅行
-
-```http
-POST /api/v1/trips
+POST /api/v1/trips/{tripId}/assistant/messages
+Idempotency-Key: uuid
 ```
 
 ```json
 {
-  "title": "重庆五日游",
-  "startDate": "2026-08-12",
-  "dayCount": 5,
-  "budget": {
-    "amount": 480000,
-    "currency": "CNY"
-  },
-  "pace": "BALANCED",
-  "travelerCount": 2,
-  "interestTags": ["HISTORY", "FOOD", "CITY_WALK"],
-  "specialRequirements": "少爬坡，每天不早于 09:00 出发",
-  "cities": [
-    {
-      "cityName": "重庆",
-      "countryCode": "CN",
-      "arrivalDate": "2026-08-12",
-      "departureDate": "2026-08-16",
-      "sortOrder": 1
-    }
-  ]
-}
-```
-
-响应 `201 Created`：
-
-```json
-{
-  "data": {
-    "id": "trip_uuid",
-    "title": "重庆五日游",
-    "status": "DRAFT",
-    "version": 1,
-    "createdAt": "2026-07-17T10:00:00+08:00"
-  }
-}
-```
-
-## 6. P0：旅行城市接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/trips/{tripId}/cities` | 查询旅行城市 |
-| POST | `/trips/{tripId}/cities` | 添加城市 |
-| PATCH | `/trips/{tripId}/cities/{tripCityId}` | 修改停留日期和顺序 |
-| DELETE | `/trips/{tripId}/cities/{tripCityId}` | 删除城市 |
-| PUT | `/trips/{tripId}/cities/order` | 批量调整城市顺序 |
-
-删除城市时，如果存在关联 `TripDay`，返回 `409 CITY_HAS_DAYS`，不进行级联删除。
-
-## 7. P0：每日行程接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/trips/{tripId}/days` | 查询全部日程 |
-| POST | `/trips/{tripId}/days` | 新增一天 |
-| GET | `/trips/{tripId}/days/{dayId}` | 获取单日详情 |
-| PATCH | `/trips/{tripId}/days/{dayId}` | 修改日期、标题和可用时间 |
-| DELETE | `/trips/{tripId}/days/{dayId}` | 删除日程 |
-
-```json
-{
-  "tripCityId": "trip_city_uuid",
-  "dayNumber": 1,
-  "date": "2026-08-12",
-  "title": "初见山城",
-  "availableFrom": "09:00",
-  "availableUntil": "21:00"
-}
-```
-
-建议唯一约束：`(trip_id, day_number)` 和 `(trip_id, date)`。
-
-## 8. P0：地点接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/places/search` | 通过后端搜索 POI |
-| POST | `/places` | 创建用户自定义地点 |
-| GET | `/places/{placeId}` | 获取地点详情 |
-| PATCH | `/places/{placeId}` | 修改用户自定义地点 |
-
-```http
-GET /api/v1/places/search?query=洪崖洞&city=重庆&lat=29.56&lng=106.57&limit=10
-```
-
-地图服务密钥必须保存在后端。后端对外部 POI 结果进行归一化，前端不依赖某一个地图供应商的原始字段。
-
-建议统一返回：
-
-```json
-{
-  "id": "place_uuid",
-  "name": "洪崖洞",
-  "category": "ATTRACTION",
-  "address": "重庆市渝中区",
-  "location": { "lat": 29.5626, "lng": 106.5784 },
-  "provider": "AMAP",
-  "providerPlaceId": "provider_id",
-  "openingHours": null,
-  "dataUpdatedAt": "2026-07-17T09:00:00+08:00"
-}
-```
-
-## 9. P0：行程项目接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/trips/{tripId}/days/{dayId}/items` | 查询单日项目 |
-| POST | `/trips/{tripId}/days/{dayId}/items` | 添加景点、餐厅、酒店或自由项 |
-| PATCH | `/trips/{tripId}/days/{dayId}/items/{itemId}` | 修改时间、备注、预算、状态或锁定状态 |
-| DELETE | `/trips/{tripId}/days/{dayId}/items/{itemId}` | 删除行程项目 |
-| PUT | `/trips/{tripId}/days/{dayId}/items/order` | 批量调整日内顺序 |
-| POST | `/trips/{tripId}/days/{dayId}/items/{itemId}/complete` | 标记已完成 |
-| POST | `/trips/{tripId}/days/{dayId}/items/{itemId}/skip` | 标记已跳过 |
-
-### 9.1 添加行程项
-
-```json
-{
-  "type": "PLACE",
-  "placeId": "place_uuid",
-  "startTime": "09:30",
-  "durationMinutes": 90,
-  "priority": "MUST_VISIT",
-  "estimatedCost": {
-    "amount": 0,
-    "currency": "CNY"
-  },
-  "note": "早上人少，适合拍照",
-  "locked": false,
-  "sortOrder": 1
-}
-```
-
-### 9.2 批量排序
-
-```http
-PUT /api/v1/trips/{tripId}/days/{dayId}/items/order
-```
-
-```json
-{
-  "version": 5,
-  "items": [
-    { "itemId": "item_1", "sortOrder": 1 },
-    { "itemId": "item_3", "sortOrder": 2 },
-    { "itemId": "item_2", "sortOrder": 3 }
-  ]
-}
-```
-
-`version` 用于乐观锁。如果页面上的数据已过期，返回 `409 TRIP_VERSION_CONFLICT`。
-
-## 10. P1：路线规划接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| POST | `/trips/{tripId}/route-plans/generate` | 生成全旅行的每日分组与路线 |
-| POST | `/trips/{tripId}/days/{dayId}/route-plans/generate` | 重新规划单日路线 |
-| GET | `/trips/{tripId}/days/{dayId}/route-plans` | 查询路线版本 |
-| GET | `/trips/{tripId}/days/{dayId}/route-plans/{routePlanId}` | 查询路线和通勤段 |
-| POST | `/trips/{tripId}/days/{dayId}/route-plans/{routePlanId}/activate` | 将某个版本设为正式路线 |
-
-### 10.1 生成单日路线
-
-```json
-{
-  "travelModes": ["WALKING", "TRANSIT"],
-  "optimizeFor": "BALANCED",
-  "departureTime": "09:00",
-  "returnToHotel": true,
-  "preserveLockedItems": true
-}
-```
-
-路线生成可能超过普通 HTTP 请求的舒适时间，建议返回 `202 Accepted`：
-
-```json
-{
-  "data": {
-    "jobId": "job_uuid",
-    "status": "QUEUED",
-    "pollUrl": "/api/v1/jobs/job_uuid"
-  }
-}
-```
-
-### 10.2 路线结果
-
-```json
-{
-  "data": {
-    "id": "route_plan_uuid",
-    "dayId": "day_uuid",
-    "version": 3,
-    "status": "CANDIDATE",
-    "summary": {
-      "distanceMeters": 18600,
-      "travelMinutes": 82,
-      "walkingMinutes": 35,
-      "estimatedTransportCost": 2800
-    },
-    "orderedItemIds": ["item_1", "item_2", "item_3"],
-    "legs": [
-      {
-        "fromItemId": "item_1",
-        "toItemId": "item_2",
-        "mode": "WALKING",
-        "durationMinutes": 8,
-        "distanceMeters": 620,
-        "polyline": "encoded_polyline",
-        "dataUpdatedAt": "2026-07-17T09:00:00+08:00"
-      }
-    ],
-    "warnings": []
-  }
-}
-```
-
-## 11. P1：任务状态接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/jobs/{jobId}` | 查询路线或 AI 任务状态 |
-| DELETE | `/jobs/{jobId}` | 请求取消任务 |
-
-状态：`QUEUED` / `RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`。
-
-第一版可以轮询 `GET /jobs/{jobId}`；后续可增加 SSE：
-
-```text
-GET /api/v1/jobs/{jobId}/events
-```
-
-## 12. P2：AI 行程调整接口
-
-AI 不直接修改 `TripDay` 或 `TripItem`。它只生成 `ChangeProposal`，之后由用户确认、拒绝或撤销。
-
-```mermaid
-flowchart LR
-    A["用户自然语言"] --> B["AI 生成变更提案"]
-    B --> C["前端展示变更摘要"]
-    C -->|Confirm| D["原子应用变更"]
-    C -->|Reject| E["保留原行程"]
-    D --> F["生成撤销记录"]
-```
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| POST | `/trips/{tripId}/ai/proposals` | 提交新调整请求 |
-| GET | `/trips/{tripId}/ai/proposals/{proposalId}` | 查询提案 |
-| POST | `/trips/{tripId}/ai/proposals/{proposalId}/confirm` | 确认并原子应用变更 |
-| POST | `/trips/{tripId}/ai/proposals/{proposalId}/reject` | 拒绝提案 |
-| POST | `/trips/{tripId}/changes/{changeId}/undo` | 撤销最近一次已应用变更 |
-
-### 12.1 生成提案
-
-```json
-{
-  "message": "今天下雨，我有点累，少走路并提前回酒店",
-  "dayId": "day_uuid",
+  "conversationId": "uuid",
+  "message": "把第二天下午调轻松，预算不超过 500 元",
   "context": {
-    "currentTime": "2026-08-12T14:20:00+08:00",
-    "currentLocation": null
+    "selectedDayId": "uuid",
+    "selectedPlaceId": null,
+    "currentPage": "planner"
   }
 }
 ```
 
-提案响应：
+响应 `202 Accepted`：
 
 ```json
 {
   "data": {
-    "id": "proposal_uuid",
-    "status": "AWAITING_CONFIRMATION",
-    "summary": "删除 1 个未锁定景点，将晚餐提前 60 分钟，改用出租车返回酒店",
-    "operations": [
-      {
-        "type": "REMOVE_ITEM",
-        "itemId": "item_uuid",
-        "before": { "name": "南山一棵树" },
-        "after": null
-      }
-    ],
-    "warnings": ["出租车费用为估算值"],
-    "expiresAt": "2026-08-12T15:20:00+08:00"
+    "runId": "uuid",
+    "conversationId": "uuid",
+    "taskType": "COMPLEX_PLANNING",
+    "status": "RUNNING"
   }
 }
 ```
 
-### 12.2 确认提案
+简单任务也创建可追踪 run，但无需启动完整 LangGraph。
 
-```json
-{
-  "expectedTripVersion": 8
-}
+### 5.3 订阅事件
+
+```http
+GET /api/v1/trips/{tripId}/assistant/runs/{runId}/events
+Accept: text/event-stream
+Last-Event-ID: 42
 ```
 
-如果提案生成后用户已手动修改行程，返回 `409 PROPOSAL_STALE`，要求重新生成。
-
-## 13. 预算接口
-
-| Method | Path | 说明 |
-| --- | --- | --- |
-| GET | `/trips/{tripId}/budget` | 查询预算概览 |
-| PATCH | `/trips/{tripId}/budget` | 修改总预算和币种 |
-| GET | `/trips/{tripId}/expenses` | 查询实际支出 |
-| POST | `/trips/{tripId}/expenses` | 记录支出 |
-| PATCH | `/trips/{tripId}/expenses/{expenseId}` | 修改支出 |
-| DELETE | `/trips/{tripId}/expenses/{expenseId}` | 删除支出 |
-
-前端详情页的预算卡片可以直接使用 `GET /trips/{tripId}/budget`。
-
-## 14. 前端页面与 API 映射
-
-| 前端页面 | 首要接口 |
-| --- | --- |
-| 首页 `/` | `GET /trips?limit=10`、`GET /trips/{tripId}/overview` |
-| 创建页 `/trips/new` | `POST /trips` |
-| 地图规划 `/planner/:id` | `GET /trips/{tripId}/planner`、TripItem CRUD、Place Search、RoutePlan Generate |
-| 我的计划 `/plans` | `GET /trips?status=&query=`、`DELETE /trips/{tripId}` |
-| 旅行详情 `/trips/:id` | `GET /trips/{tripId}/overview`、`GET /trips/{tripId}/days`、`GET /trips/{tripId}/budget` |
-| AI 侧边栏 | Proposal Create / Get / Confirm / Reject / Undo |
-
-### 14.1 规划页聚合响应
-
-`GET /trips/{tripId}/planner` 是面向页面的聚合查询，用于避免初次进入规划页时发起过多串行请求。
-
-```json
-{
-  "data": {
-    "trip": {},
-    "cities": [],
-    "days": [
-      {
-        "id": "day_uuid",
-        "items": [],
-        "activeRoutePlan": null
-      }
-    ],
-    "places": {},
-    "permissions": {
-      "canEdit": true,
-      "canDelete": true
-    },
-    "version": 8
-  }
-}
-```
-
-## 15. 并发、事务和删除策略
-
-### 15.1 乐观锁
-
-- `Trip` 保存 `version`。
-- 批量排序、确认 AI 提案和激活路线时传入预期版本。
-- 版本不匹配返回 `409`，前端提示刷新数据。
-
-### 15.2 事务
-
-以下操作必须在单个数据库事务中完成：
-
-- 创建 Trip + TripCity + TripDay。
-- 批量更新 TripItem 顺序。
-- 激活 RoutePlan 并应用新顺序。
-- 确认 AI ChangeProposal。
-- 撤销已应用变更。
-
-### 15.3 删除
-
-- `Trip` 使用软删除，便于误删恢复和撤销。
-- `TripItem` 可使用软删除或变更日志，便于 AI 撤销。
-- `Place` 是可复用主数据，删除 TripItem 时不删除 Place。
-- 用户注销采用异步数据删除任务。
-
-## 16. 权限与安全
-
-1. 所有 `/trips/{tripId}` 接口必须校验 `trip.user_id == current_user.id`。
-2. 不能只依赖前端传入的 `userId`。
-3. 地图和 LLM API Key 不得返回前端。
-4. 特殊要求、位置和用户记忆属于敏感个人数据，日志中不记录原文。
-5. 位置信息只在用户明确授权后上传。
-6. AI 确认接口必须检查提案归属、过期时间、Trip 版本和幂等键。
-
-## 17. 实时数据标记
-
-营业时间、票价、天气和通勤时间可能变化。相关响应应包含：
-
-```json
-{
-  "source": "AMAP",
-  "dataUpdatedAt": "2026-07-17T09:00:00+08:00",
-  "isEstimate": true,
-  "verificationRequired": true
-}
-```
-
-AI 不得将无法验证的实时信息写成确定事实。
-
-## 18. 实施顺序
-
-### Phase 1：前端持久化
-
-1. `GET /trips`
-2. `POST /trips`
-3. `GET /trips/{tripId}/planner`
-4. TripDay 与 TripItem CRUD
-5. `GET /trips/{tripId}/overview`
-6. 前端用 API 替换 `src/data/mock.ts`
-
-### Phase 2：地图与路线
-
-1. Place Search
-2. RoutePlan Generate
-3. Job Status
-4. RoutePlan Activate
-5. 行程锁定和批量排序
-
-### Phase 3：AI Agent
-
-1. ChangeProposal Create
-2. Proposal Confirm / Reject
-3. Change Undo
-4. SSE 流式状态
-5. 用户偏好与旅行记忆
-
-## 19. OpenAPI 与联调建议
-
-- Spring Boot 使用 `springdoc-openapi` 生成 OpenAPI 3.1 文档。
-- 前端根据 OpenAPI 自动生成 TypeScript Client 和类型，减少手写字段不一致。
-- 在 CI 中检查 OpenAPI breaking changes。
-- 开发环境使用 Mock Server，使前端可以在后端完成前按合同联调。
-- API 返回字段使用 camelCase，数据库字段使用 snake_case。
-
-## 20. MVP 最小接口集
-
-如果希望尽快让当前 5 个页面从 Mock Data 转为真实数据，第一版只需先实现：
+事件：
 
 ```text
-GET    /api/v1/trips
-POST   /api/v1/trips
-GET    /api/v1/trips/{tripId}/overview
-GET    /api/v1/trips/{tripId}/planner
-PATCH  /api/v1/trips/{tripId}
-DELETE /api/v1/trips/{tripId}
-
-POST   /api/v1/trips/{tripId}/days/{dayId}/items
-PATCH  /api/v1/trips/{tripId}/days/{dayId}/items/{itemId}
-DELETE /api/v1/trips/{tripId}/days/{dayId}/items/{itemId}
-PUT    /api/v1/trips/{tripId}/days/{dayId}/items/order
+run.started
+stage.changed
+assistant.delta
+tool.started
+tool.completed
+proposal.ready
+run.interrupted
+run.completed
+run.failed
 ```
 
-这 10 个接口可以先完成创建旅行、列表查询、详情展示、地点增删修改和顺序保存。地图搜索、路线规划和 AI 提案可以在此基础上逐步增加。
+示例：
+
+```text
+id: 42
+event: stage.changed
+data: {"stage":"VALIDATE_CONSTRAINTS","label":"检查时间与预算约束"}
+```
+
+### 5.4 查询 run
+
+```http
+GET /api/v1/trips/{tripId}/assistant/runs/{runId}
+```
+
+用于 SSE 重连、页面恢复和最终状态查询。
+
+### 5.5 取消 run
+
+```http
+POST /api/v1/trips/{tripId}/assistant/runs/{runId}/cancel
+```
+
+取消只停止未完成流程；已确认且已提交的事务不能伪装撤回。
+
+## 6. ChangeProposal API（简单与三类复杂提案已实现）
+
+### 6.1 查询提案
+
+```http
+GET /api/v1/trips/{tripId}/assistant/proposals/{proposalId}
+```
+
+响应至少包含：
+
+```json
+{
+  "data": {
+    "proposalId": "uuid",
+    "tripId": "uuid",
+    "baseTripVersion": 12,
+    "status": "PENDING_CONFIRMATION",
+    "summary": "调整第二天下午并降低预算",
+    "operations": [],
+    "budgetDeltaMinor": -12000,
+    "routeDelta": {},
+    "conflicts": [],
+    "warnings": [],
+    "sources": []
+  }
+}
+```
+
+### 6.2 确认提案
+
+```http
+POST /api/v1/trips/{tripId}/assistant/proposals/{proposalId}/confirm
+Idempotency-Key: uuid
+```
+
+```json
+{
+  "baseTripVersion": 12
+}
+```
+
+Spring Boot 在同一事务中：
+
+1. 检查提案状态与 trip 归属；
+2. 比较当前版本；
+3. 校验锁定项和操作 Schema；
+4. 应用全部操作；
+5. 标记受影响路线 `STALE`；
+6. 写审计记录和新版本；
+7. 返回最新 planner 聚合。
+
+版本不一致返回 `409 TRIP_VERSION_CONFLICT`。
+
+### 6.3 拒绝或继续修改
+
+```http
+POST /api/v1/trips/{tripId}/assistant/proposals/{proposalId}/reject
+POST /api/v1/trips/{tripId}/assistant/proposals/{proposalId}/revise
+```
+
+`revise` 携带用户补充文本并创建新 run；旧提案保留为历史，不覆盖。
+
+## 7. Spring 内部工具 API（部分已实现）
+
+内部前缀：
+
+```text
+/internal/v1/agent
+```
+
+只允许 Agent Service 调用。当前接口必须携带 `X-WanderMate-Agent-Token`；未配置 `WANDERMATE_AGENT_INTERNAL_TOKEN` 时内部接口保持关闭。
+
+### 7.1 内部工具
+
+| 方法 | 路径 | 工具 | 状态 |
+| --- | --- | --- | --- |
+| GET | `/trips/{tripId}/context` | `get_trip_context` | 已实现 |
+| GET | `/trips/{tripId}/budget` | `summarize_budget` | 已实现 |
+| POST | `/constraints/check` | `check_constraints` | 已实现，检查当前正式行程 |
+| POST | `/places/search` | `search_places` | 已实现 |
+| POST | `/routes/calculate` | `calculate_route` | 已实现 |
+| POST | `/knowledge/search` | `retrieve_user_documents` | 已实现，只读且返回来源片段 |
+| POST | `/trips/{tripId}/proposals` | 创建单操作提案 | 已实现 |
+| POST | `/trips/{tripId}/full-itinerary-proposals` | 创建空白旅行完整行程提案 | 已实现 |
+| POST | `/trips/{tripId}/cross-day-proposals` | 创建已有行程跨日多移动提案 | 已实现 |
+| POST | `/trips/{tripId}/budget-replan-proposals` | 创建已有行程多删除预算优化提案 | 已实现 |
+| POST | `/routes/day` | `calculate_day_route` | 待实现 |
+| POST | `/weather/query` | `get_weather` | 待实现 |
+
+### 7.2 Agent Service 简单任务（已实现）
+
+`POST http://127.0.0.1:8090/v1/tasks` 接收旅行和页面上下文。`KNOWLEDGE` 只读意图调用 Spring 内部检索并返回 `RAG` 来源；天气、路线、当前预算和约束意图优先使用正式工具。复杂规划默认返回 `UNSUPPORTED`；启用并配置 OpenAI 后，可走完整生成、跨日调整或预算重规划。浏览器不得直接调用该端点。
+
+### 7.3 写入（简单与复杂提案已实现）
+
+Agent 只创建提案，浏览器通过公开确认端点完成最终决定：
+
+```http
+POST /api/v1/trips/{tripId}/assistant/proposals/{proposalId}/confirm
+Idempotency-Key: <unique-key>
+```
+
+当前只读请求必须带 service token，不接受 userId、SQL 或任意 URL。后续写入请求还必须带 tripVersion、runId、proposalId 和 idempotencyKey，并由 Spring 校验旅行归属。
+
+## 8. 数据来源
+
+工具结果统一返回：
+
+```json
+{
+  "ok": true,
+  "data": {},
+  "source": "DATABASE|AMAP|WEATHER_API|RAG|ESTIMATE",
+  "observedAt": "2026-07-27T12:00:00+08:00",
+  "warnings": [],
+  "retryable": false
+}
+```
+
+- 当前旅行：`DATABASE`
+- 地点/路线：`AMAP`
+- 天气：`WEATHER_API`
+- 用户攻略：`RAG`
+- 无外部服务时的确定性结果：`ESTIMATE`
+
+## 9. 状态码
+
+| 状态 | 场景 |
+| --- | --- |
+| 200 | 查询或同步操作成功 |
+| 201 | 资源创建成功 |
+| 202 | Agent run 已接受 |
+| 204 | 删除成功 |
+| 400 | 参数或 Schema 错误 |
+| 404 | 资源不存在或不属于当前用户 |
+| 409 | 版本、状态或幂等冲突 |
+| 422 | 需求/提案无法通过业务校验 |
+| 429 | 外部供应商或模型限流 |
+| 502 | 外部工具失败且无可用结果 |
+| 503 | Agent/地图/天气服务不可用 |
+
+## 10. 安全
+
+- 真实 Key 只放环境变量；
+- `/internal` 不暴露给浏览器；
+- 上传资料在 P2 实现类型、大小、扫描与删除策略；
+- RAG 文本被视为不可信资料，不能改变系统规则；
+- 请求/响应日志脱敏；
+- 工具设置允许列表、超时和有限重试；
+- SSE 连接校验 trip 归属。
+
+## 11. 兼容与实施顺序
+
+已完成：保持现有旅行和地图接口兼容；加入 Conversation、AgentRun、ChangeProposal、ProposalOperation、IdempotencyRecord 和 AuditEvent 持久化结构；加入旅行上下文、预算汇总和当前约束检查内部只读工具；实现 `ADD_ITEM`、`DELETE_ITEM`、`MOVE_ITEM` 单操作提案的生成、查询、确认、拒绝、版本冲突、请求哈希幂等和审计。
+
+后续顺序：
+
+1. 增加完整 conversation/run/events API；
+2. LangGraph 八节点、完整生成、跨日调整和预算重规划 ChangeProposal 已完成；继续实现 interrupt/resume；
+3. 补齐内部地点/路线工具，再接天气和 RAG。
+
+AI API 实施前，前端手动规划流程不依赖这些目标接口。
+
+### 11.1 已实现的简单提案约束（2026-07-28）
+
+- `AGENT_WRITE_ENABLED=false` 默认关闭创建和确认写提案。
+- 一个简单提案仅允许一个 `ADD_ITEM`、`DELETE_ITEM` 或 `MOVE_ITEM` 操作。
+- 删除和移动锁定项会被拒绝。
+- 确认必须携带 `Idempotency-Key`；相同键和请求返回相同结果，不重复写入。
+- 旅行版本变化时返回 `409 TRIP_VERSION_CONFLICT`，提案标记为 `CONFLICTED`。
+- Agent 仅调用 Spring 内部提案接口，不直接连接业务数据库。
+
+### 11.2 完整生成响应（2026-07-28 已实现）
+
+复杂规划成功时 `run.completed.status=NEEDS_CONFIRMATION`，`data` 是正式提案响应，`operations` 为 1–42 个 `ADD_ITEM`。确认端点继续校验 feature flag、旅行版本和空白状态；相同幂等键不会重复应用。约束不通过的 checkpoint 草案不会被前端当作可确认提案。
+
+### 11.3 预算重规划约束（2026-07-28 已实现）
+
+- 内部创建端点接收 `baseTripVersion`、`targetBudgetMinor`、1–42 个 `removals`、`routeDelta` 和 `constraintReport`。
+- 每个 removal 只能引用当前旅行中的既有地点；重复 ID、错误日期、锁定地点、`MUST_GO` 或 `HOTEL` 会被拒绝。
+- `routeDelta.affectedDayNumbers` 必须与删除地点所在日期集合完全一致。
+- Spring 独立复算当前活动成本、当前有效路线交通成本、删除金额、候选交通成本和候选总额；报告数值不一致或超过目标时返回校验错误。
+- 成功响应包含负数 `budgetDeltaMinor` 和 `constraintReport`。确认时只允许同一提案内的 `DELETE_ITEM`，并再次校验版本、保护规则和幂等键。
+- 确认删除后受影响日期旧路线变为 `STALE`；`routeDelta` 不自动成为正式 RoutePlan。

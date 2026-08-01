@@ -12,4 +12,5 @@ public class RoutePlanController {
     public RoutePlanController(TripService service) { this.service = service; }
     @PostMapping("/generate") public ApiEnvelope<RoutePlanResponse> generate(@PathVariable UUID tripId, @PathVariable UUID dayId, @Valid @RequestBody GenerateRouteRequest request) { return ApiEnvelope.of(service.generateRoute(tripId, dayId, request)); }
     @GetMapping public ApiEnvelope<List<RoutePlanResponse>> history(@PathVariable UUID tripId, @PathVariable UUID dayId) { return ApiEnvelope.of(service.routeHistory(tripId, dayId)); }
+    @PostMapping("/{routePlanId}/activate") public ApiEnvelope<RoutePlanResponse> activate(@PathVariable UUID tripId, @PathVariable UUID dayId, @PathVariable UUID routePlanId) { return ApiEnvelope.of(service.activateRoute(tripId, dayId, routePlanId)); }
 }

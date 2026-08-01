@@ -55,6 +55,8 @@ export interface ApiRoutePlan {
   warnings: string[]
   provider: string
   calculatedAt: string
+  activatable: boolean
+  activationBlockReason?: string
 }
 
 export interface ApiItem {
@@ -186,4 +188,8 @@ export const tripApi = {
         preserveLockedItems: true,
       }),
     }),
+  routeHistory: (tripId: string, dayId: string) =>
+    apiRequest<ApiRoutePlan[]>(`/api/v1/trips/${tripId}/days/${dayId}/route-plans`),
+  activateRoute: (tripId: string, dayId: string, routePlanId: string) =>
+    apiRequest<ApiRoutePlan>(`/api/v1/trips/${tripId}/days/${dayId}/route-plans/${routePlanId}/activate`, { method: 'POST' }),
 }

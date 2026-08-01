@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Calendar, EditPen, House, Money, Share } from '@element-plus/icons-vue'
+import { Calendar, EditPen, House, MapLocation, Money, Share } from '@element-plus/icons-vue'
 import DayTimeline from '../components/DayTimeline.vue'
 import MapCanvas from '../components/MapCanvas.vue'
 import { useTripStore } from '../stores/tripStore'
@@ -46,11 +46,12 @@ const share = async () => {
       <button class="hero-back" @click="router.push('/')"><House />返回首页</button>
       <div class="hero-art"><span class="hero-sun" /><span class="hero-lines" /><b>{{ trip.city }}</b></div>
       <div class="hero-content"><p>{{ trip.country }} · PERSONAL JOURNEY</p><h1>{{ trip.title }}</h1><div class="hero-facts"><span><Calendar />{{ trip.date }}</span><span>{{ trip.days }} 天 {{ Math.max(0, trip.days - 1) }} 晚</span><span><Money />预算 ¥{{ trip.budget.toLocaleString() }}</span></div></div>
-      <div class="hero-actions"><el-button :icon="Share" @click="share">分享</el-button><el-button type="primary" :icon="EditPen" @click="router.push(`/planner/${trip.id}`)">继续编辑</el-button></div>
+      <div class="hero-actions"><el-button :icon="Share" @click="share">分享</el-button><el-button :icon="MapLocation" @click="router.push(`/trips/${trip.id}/today`)">今日行程</el-button><el-button type="primary" :icon="EditPen" @click="router.push(`/planner/${trip.id}`)">继续编辑</el-button></div>
     </section>
 
     <section class="detail-body">
       <div class="detail-itinerary">
+        <button class="today-mode-entry" type="button" @click="router.push(`/trips/${trip.id}/today`)"><span><MapLocation /></span><span><b>打开今日行程</b><small>查看下一站、通勤和完成状态</small></span><strong>进入旅行模式 →</strong></button>
         <header class="section-header"><div><p class="eyebrow">DAILY PLAN</p><h2>每日行程</h2></div><span>共 {{ totalPlaces }} 个地点</span></header>
         <el-collapse v-model="openDays" class="day-collapse">
           <el-collapse-item v-for="group in dayGroups" :key="group.day" :name="String(group.day)">
